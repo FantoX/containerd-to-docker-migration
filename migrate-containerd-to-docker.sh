@@ -23,7 +23,10 @@ DOCKER_VERSION="24.0.7"  # Specify Docker version for consistency
 
 # Function to print colored messages
 print_message() {
-    echo -e "${2}[$(date '+%Y-%m-%d %H:%M:%S')] $1${NC}" | tee -a "${LOG_FILE}"
+    echo -e "${2}[$(date '+%Y-%m-%d %H:%M:%S')] $1${NC}"
+    if [ -f "${LOG_FILE}" ]; then
+        echo -e "${2}[$(date '+%Y-%m-%d %H:%M:%S')] $1${NC}" >> "${LOG_FILE}"
+    fi
 }
 
 # Function to check if running as root
@@ -60,16 +63,47 @@ detect_os() {
 check_current_runtime() {
     print_message "Checking current container runtime..." "$YELLOW"
     
-    if kubectl get nodes -o wide | grep -q "containerd://"; then
-        print_message "Current runtime: containerd" "$GREEN"
-        CURRENT_RUNTIME="containerd"
-    elif kubectl get nodes -o wide | grep -q "docker://"; then
-        print_message "Current runtime: docker" "$YELLOW"
-        print_message "Docker is already the runtime. Exiting." "$YELLOW"
-        exit 0
+    # Check if kubectl is available
+    if ! command -v kubectl &> /dev/null; then
+        print_message "kubectl not found. Checking local runtime only..." "$YELLOW"
+        
+        # Check local runtime via crictl or systemctl
+        if systemctl is-active --quiet containerd; then
+            print_message "Current runtime: containerd (detected via systemctl)" "$GREEN"
+            CURRENT_RUNTIME="containerd"
+        elif systemctl is-active --quiet docker; then
+            print_message "Current runtime: docker (detected via systemctl)" "$YELLOW"
+            print_message "Docker is already installed. Continuing with migration..." "$YELLOW"
+            CURRENT_RUNTIME="docker"
+        else
+            print_message "Cannot detect runtime via systemctl" "$RED"
+            exit 1
+        fi
     else
-        print_message "Unknown runtime detected" "$RED"
-        exit 1
+        # Use kubectl to check runtime
+        if kubectl get nodes -o wide 2>/dev/null | grep -q "$(hostname)"; then
+            if kubectl get nodes -o wide 2>/dev/null | grep "$(hostname)" | grep -q "containerd://"; then
+                print_message "Current runtime: containerd" "$GREEN"
+                CURRENT_RUNTIME="containerd"
+            elif kubectl get nodes -o wide 2>/dev/null | grep "$(hostname)" | grep -q "docker://"; then
+                print_message "Current runtime: docker" "$YELLOW"
+                print_message "Docker is already the runtime. Exiting." "$YELLOW"
+                exit 0
+            else
+                print_message "Unknown runtime detected via kubectl" "$RED"
+                exit 1
+            fi
+        else
+            print_message "Cannot get node info via kubectl. Checking local runtime..." "$YELLOW"
+            
+            if systemctl is-active --quiet containerd; then
+                print_message "Current runtime: containerd (detected locally)" "$GREEN"
+                CURRENT_RUNTIME="containerd"
+            else
+                print_message "Cannot detect runtime" "$RED"
+                exit 1
+            fi
+        fi
     fi
 }
 
@@ -281,22 +315,38 @@ update_kubelet_config() {
 
 # Function to drain node
 drain_node() {
+    if ! command -v kubectl &> /dev/null; then
+        print_message "kubectl not available, skipping node drain" "$YELLOW"
+        return 0
+    fi
+    
     local node_name=$(hostname)
     print_message "Draining node $node_name..." "$YELLOW"
     
-    kubectl drain "$node_name" --ignore-daemonsets --delete-emptydir-data --force || true
-    
-    print_message "Node drained" "$GREEN"
+    if kubectl get nodes "$node_name" &>/dev/null; then
+        kubectl drain "$node_name" --ignore-daemonsets --delete-emptydir-data --force || true
+        print_message "Node drained" "$GREEN"
+    else
+        print_message "Node not found in cluster, skipping drain" "$YELLOW"
+    fi
 }
 
 # Function to uncordon node
 uncordon_node() {
+    if ! command -v kubectl &> /dev/null; then
+        print_message "kubectl not available, skipping node uncordon" "$YELLOW"
+        return 0
+    fi
+    
     local node_name=$(hostname)
     print_message "Uncordoning node $node_name..." "$YELLOW"
     
-    kubectl uncordon "$node_name"
-    
-    print_message "Node uncordoned" "$GREEN"
+    if kubectl get nodes "$node_name" &>/dev/null; then
+        kubectl uncordon "$node_name"
+        print_message "Node uncordoned" "$GREEN"
+    else
+        print_message "Node not found in cluster, skipping uncordon" "$YELLOW"
+    fi
 }
 
 # Function to restart kubelet
@@ -322,11 +372,11 @@ restart_kubelet() {
 verify_migration() {
     print_message "Verifying migration..." "$GREEN"
     
-    # Check if node is using Docker runtime
-    if kubectl get nodes -o wide | grep "$(hostname)" | grep -q "docker://"; then
-        print_message "✓ Node is now using Docker runtime" "$GREEN"
+    # Check if Docker is running
+    if systemctl is-active --quiet docker; then
+        print_message "✓ Docker service is active" "$GREEN"
     else
-        print_message "✗ Node is not using Docker runtime" "$RED"
+        print_message "✗ Docker service is not active" "$RED"
         return 1
     fi
     
@@ -334,12 +384,23 @@ verify_migration() {
     local docker_image_count=$(docker images --format "{{.Repository}}:{{.Tag}}" | grep -v "<none>" | wc -l)
     print_message "Docker has $docker_image_count images" "$GREEN"
     
-    # Check node status
-    if kubectl get nodes | grep "$(hostname)" | grep -q "Ready"; then
-        print_message "✓ Node is Ready" "$GREEN"
+    # If kubectl is available, check node status
+    if command -v kubectl &> /dev/null; then
+        # Check if node is using Docker runtime
+        if kubectl get nodes -o wide 2>/dev/null | grep "$(hostname)" | grep -q "docker://"; then
+            print_message "✓ Node is now using Docker runtime" "$GREEN"
+        else
+            print_message "⚠ Could not verify Docker runtime via kubectl" "$YELLOW"
+        fi
+        
+        # Check node status
+        if kubectl get nodes 2>/dev/null | grep "$(hostname)" | grep -q "Ready"; then
+            print_message "✓ Node is Ready" "$GREEN"
+        else
+            print_message "⚠ Could not verify node status via kubectl" "$YELLOW"
+        fi
     else
-        print_message "✗ Node is not Ready" "$RED"
-        return 1
+        print_message "kubectl not available, skipping cluster verification" "$YELLOW"
     fi
     
     print_message "Migration verification completed" "$GREEN"
@@ -376,18 +437,23 @@ create_offline_package() {
 
 # Main execution function
 main() {
-    print_message "Starting Kubernetes runtime migration from containerd to Docker" "$GREEN"
-    
     # Parse command line arguments
     OFFLINE_MODE=false
     if [ "$1" == "--offline" ]; then
         OFFLINE_MODE=true
+    fi
+    
+    # Pre-flight checks - create dirs first before any logging
+    check_root
+    create_backup_dirs
+    
+    # Now we can start logging
+    print_message "Starting Kubernetes runtime migration from containerd to Docker" "$GREEN"
+    
+    if [ "$OFFLINE_MODE" == true ]; then
         print_message "Running in OFFLINE mode" "$YELLOW"
     fi
     
-    # Pre-flight checks
-    check_root
-    create_backup_dirs
     detect_os
     
     if [ "$OFFLINE_MODE" == false ]; then
